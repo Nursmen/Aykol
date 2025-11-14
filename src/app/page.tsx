@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useRef, useEffect } from 'react';
+import dynamic from 'next/dynamic';
 
 type Message = {
   role: 'user' | 'assistant';
@@ -12,9 +13,13 @@ export default function ChatPage() {
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [buttonTransform, setButtonTransform] = useState('');
+  const [uploadButtonHover, setUploadButtonHover] = useState(false);
   const [loadingMessageIndex, setLoadingMessageIndex] = useState(0);
+  const [uploadedDocumentText, setUploadedDocumentText] = useState<string>('');
+  const [uploadedFileName, setUploadedFileName] = useState<string>('');
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const loadingMessages = [
     'Собираю информацию',
@@ -65,6 +70,126 @@ export default function ChatPage() {
 
   const handleButtonMouseLeave = () => {
     setButtonTransform('');
+  };
+
+  const extractTextFromPDF = async (file: File): Promise<string> => {
+    // Load PDF.js from CDN to avoid Next.js bundling issues
+    if (typeof window !== 'undefined' && !(window as any).pdfjsLib) {
+      // Dynamically load PDF.js library from CDN
+      await new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
+        script.onload = resolve;
+        script.onerror = reject;
+        document.head.appendChild(script);
+      });
+    }
+
+    const pdfjsLib = (window as any).pdfjsLib;
+
+    // Set worker source
+    pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+
+    const arrayBuffer = await file.arrayBuffer();
+    const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+    let fullText = '';
+
+    for (let i = 1; i <= pdf.numPages; i++) {
+      const page = await pdf.getPage(i);
+      const textContent = await page.getTextContent();
+      const pageText = textContent.items
+        .map((item: any) => item.str)
+        .join(' ');
+      fullText += pageText + '\n';
+    }
+
+    return fullText;
+  };
+
+  const handleFileUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+
+    if (file.type !== 'application/pdf') {
+      alert('Пожалуйста, загрузите PDF файл');
+      return;
+    }
+
+    setIsLoading(true);
+    setMessages((prev) => [...prev, {
+      role: 'user',
+      content: `📎 Загружен файл: ${file.name}`
+    }]);
+    setMessages((prev) => [...prev, { role: 'assistant', content: '' }]);
+
+    try {
+      const pdfText = await extractTextFromPDF(file);
+      console.log('Extracted PDF text:', pdfText.substring(0, 200));
+
+      // Store the document text for future questions
+      setUploadedDocumentText(pdfText);
+      setUploadedFileName(file.name);
+
+      // Send PDF text to LLM for analysis
+      const analysisMessage = { role: 'user', content: `Проанализируй следующий документ и кратко опиши его содержание:\n\n${pdfText.substring(0, 4000)}` };
+
+      const response = await fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messages: [analysisMessage]
+        }),
+      });
+
+      if (!response.ok) throw new Error('Failed to get response');
+
+      const reader = response.body?.getReader();
+      const decoder = new TextDecoder();
+      let assistantMessage = '';
+
+      while (true) {
+        const { done, value } = await reader!.read();
+        if (done) break;
+
+        const chunk = decoder.decode(value, { stream: true });
+        const lines = chunk.split('\n');
+
+        for (const line of lines) {
+          if (line.startsWith('data: ')) {
+            const data = line.slice(6).trim();
+            if (data === '[DONE]' || data === '') continue;
+
+            try {
+              const parsed = JSON.parse(data);
+              if (parsed.content) {
+                assistantMessage += parsed.content;
+                setMessages((prev) => {
+                  const newMessages = [...prev];
+                  newMessages[newMessages.length - 1] = {
+                    role: 'assistant',
+                    content: assistantMessage
+                  };
+                  return newMessages;
+                });
+              }
+            } catch (e) {
+              console.debug('Skipping invalid JSON chunk:', data);
+            }
+          }
+        }
+      }
+    } catch (error) {
+      console.error('PDF upload error:', error);
+      setMessages((prev) => [
+        ...prev.slice(0, -1),
+        { role: 'assistant', content: 'Ошибка при обработке PDF файла.' },
+      ]);
+    } finally {
+      setIsLoading(false);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
+    }
   };
 
   const sendMessage = async (e: React.FormEvent) => {
@@ -331,22 +456,38 @@ export default function ChatPage() {
           gap: '12px',
         }}
       >
-        {/* Uncomment if needed:
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="application/pdf"
+          onChange={handleFileUpload}
+          style={{ display: 'none' }}
+        />
         <button
           type="button"
+          onClick={() => fileInputRef.current?.click()}
+          disabled={isLoading}
+          onMouseEnter={() => setUploadButtonHover(true)}
+          onMouseLeave={() => setUploadButtonHover(false)}
           style={{
-            padding: '14px 20px',
-            background: '#252525',
-            color: '#aaa',
-            border: '1px solid #404040',
-            borderRadius: '8px',
-            fontSize: '16px',
-            cursor: 'pointer',
+            width: '56px',
+            height: '56px',
+            background: isLoading ? '#1a1a1a' : uploadButtonHover ? 'linear-gradient(135deg, #1e40af 0%, #3b82f6 100%)' : '#252525',
+            color: isLoading ? '#444' : uploadButtonHover ? '#ffffff' : '#888',
+            border: `2px solid ${isLoading ? '#333' : uploadButtonHover ? '#3b82f6' : '#404040'}`,
+            borderRadius: '12px',
+            fontSize: '24px',
+            cursor: isLoading ? 'not-allowed' : 'pointer',
+            transition: 'all 0.3s cubic-bezier(0.4, 0, 0.2, 1)',
+            transform: uploadButtonHover && !isLoading ? 'scale(1.15) rotate(5deg)' : 'scale(1) rotate(0deg)',
+            boxShadow: uploadButtonHover && !isLoading ? '0 8px 20px rgba(59, 130, 246, 0.4)' : '0 2px 4px rgba(0, 0, 0, 0.3)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
           }}
         >
-          Options
+          📎
         </button>
-        */}
         <input
           type="text"
           value={input}
